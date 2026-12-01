@@ -1,0 +1,14 @@
+name: qwen-limits
+label: Qwen limits
+version: 1.0.0
+kind: standalone
+description: >
+  Qwen Plus subscription limits in the Hermes desktop status bar: weekly agent
+  quota, reset countdown and available reset cards.
+  Лимиты подписки Qwen Plus в статус-баре: недельный лимит агента, счётчик сброса и доступные сбросы.
+author: degin
+license: MIT
+requires_hermes: ">=0.22.5"
+requires_env: []
+provides_tools: []
+provides_hooks: []
