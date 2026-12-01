@@ -12,6 +12,8 @@ The chip stays live **without keeping the Qwen app open** — the backend refres
 - Colour shifts green → yellow → red as you spend the allowance.
 - Click the chip to force a refresh; otherwise it polls every 2 minutes.
 
+![Qwen limits in the Hermes status bar](screenshots/qwen-limits.png)
+
 Qwen Plus exposes a **single weekly pool** (one `remainingPercent`, one weekly `resetAt`) — there is no 5-hour sub-window like some other providers. The whole weekly allowance can be spent in a day.
 
 ## Requirements
