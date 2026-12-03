@@ -2,7 +2,7 @@
 
 A [Hermes](https://hermes-agent.nousresearch.com) desktop plugin that shows your **Qwen Plus subscription quota** in the status bar: the weekly agent allowance used, a countdown to the weekly reset, and any available reset cards.
 
-The chip stays live **without keeping the Qwen app open** — the backend refreshes the Qwen web session on its own.
+The chip is live when the Qwen app (or a chat.qwen.ai tab) has been active recently — the plugin reads the access token the app already stored, read-only, and never refreshes your session.
 
 > **Platform: Windows only.** The plugin reads the local Qwen desktop app session under `%APPDATA%\Qwen`. macOS/Linux are not supported by this version.
 
@@ -36,19 +36,19 @@ Pin a specific commit with `--ref <40-char SHA>` if you prefer.
 
 ## How it works
 
-1. Reads the Qwen `refresh_token` cookie from `%APPDATA%\Qwen\Network\Cookies` (SQLite, opened read-only/immutable).
-2. Mints a short-lived web access JWT via `https://auth.qwen.ai/api/v2/auths/refresh`.
-3. Queries `https://sg-entitlement.qwen.com/api/entitlement/agent/usage` for the weekly quota.
-4. Sends **only** the used percentage and reset timestamps to the status-bar UI.
+1. Reads the most recent live **access** JWT from the Qwen app's Local Storage leveldb logs (`%APPDATA%\Qwen\Local Storage\leveldb`), strictly read-only. Browser profiles are never touched, and the plugin never reads or refreshes the app's `refresh_token` cookie.
+2. Queries `https://sg-entitlement.qwen.com/api/entitlement/agent/usage` for the weekly quota.
+3. Sends **only** the used percentage and reset timestamps to the status-bar UI.
 
-The access JWT lives ~15 minutes; the backend re-mints it from the refresh cookie as needed, so the chip works even when the Qwen app and browser tab are closed.
+The access JWT lives ~15 minutes; when the app hasn't run recently there is no fresh token and the chip shows a `no_token` state — sign in / reopen the Qwen app to bring the chip back.
 
 ## Privacy & security
 
 This plugin touches your local Qwen session, so here is exactly what it does:
 
-- **Reads your local Qwen session cookie** (`refresh_token`) from the Qwen app's cookie store, to keep the quota fresh without the app running.
-- **Network calls go only to Qwen's own endpoints**: `auth.qwen.ai` (session refresh) and `sg-entitlement.qwen.com` (quota). No third-party servers, no analytics, no telemetry.
+- **Reads one local store only**: the Qwen app's own Local Storage leveldb logs (`%APPDATA%\Qwen\Local Storage\leveldb`), to pick up the access token the app already stored. Read-only; no browser profiles, no cookie databases.
+- **The login session is never refreshed.** The plugin does not touch `auth.qwen.ai` or the app's `refresh_token` cookie; it uses the stored access token until it expires.
+- **Network calls go only to Qwen's quota endpoints** (`sg-entitlement.qwen.com`). No third-party servers, no analytics, no telemetry. Requests carry the Qwen web-client headers (`Authorization: Bearer <access JWT>`, `Origin`/`Referer: https://chat.qwen.ai/`, a desktop Chrome `User-Agent`, `source: web`, `Version: 0.3.54`).
 - **Tokens stay in the backend process memory.** They are never written to disk by the plugin, never passed to the renderer, and never enter chat or logs. Only `used_percent` and reset times leave the backend.
 - The plugin reads no `.env` and requires no environment secrets (`requires_env: []`).
 - Requests bypass system proxy settings (the Qwen endpoints reject proxied/automated traffic with a WAF challenge).
@@ -58,7 +58,7 @@ Sign-in and any captcha are handled by you in the Qwen app — the plugin never 
 ## Limitations
 
 - **Windows only** (Qwen app session paths are Windows-specific).
-- Depends on Qwen's private web API (`auth.qwen.ai`, `sg-entitlement.qwen.com`) and a pinned frontend version header; these may change and require an update.
+- Depends on Qwen's private web API (`sg-entitlement.qwen.com`) and a pinned frontend version header; these may change and require an update.
 - Shows the weekly agent quota only.
 
 ## License

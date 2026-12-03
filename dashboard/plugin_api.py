@@ -1,4 +1,4 @@
-"""Лимиты подписки Qwen Plus для статус-бара. Вер. 3.
+"""Лимиты подписки Qwen Plus для статус-бара. Вер. 4.
 
 GET /api/plugins/qwen-limits/usage[?refresh=1] ->
     {level, windows: [{id, used_percent, resets_at_ms}], low, status,
@@ -10,21 +10,15 @@ GET /api/plugins/qwen-limits/usage[?refresh=1] ->
         data: {status, remainingPercent, resetAt (мс), memberType, lowCredits{...}}
   GET  https://sg-entitlement.qwen.com/api/entitlement/reset_card/remain
         data: {coupons: [{status: UNUSED, gmtExpire (мс), ...}]}
-  POST https://sg-member.qwen.com/api/member/level/query
-        data: {memberType, memberName, expireTime, productId}
 
-Авторизация — короткоживущий (15 мин) JWT веб-сессии chat.qwen.ai. Два пути:
-  1. Приложение Qwen или вкладка браузера запущены — берём самый свежий живой
-     access JWT из их leveldb WAL-логов (значения открытым текстом):
-       %APPDATA%/Qwen/Local Storage/leveldb
-       %LOCALAPPDATA%/Google/Chrome/User Data/Default/Local Storage/leveldb
-  2. Ничего не запущено — сами обновляем сессию: refresh-cookie (30 дней,
-     plaintext-колонка value в Cookies-базе приложения, пока оно закрыто)
-     отправляется в GET https://auth.qwen.ai/api/v2/auths/refresh.
-     Ротации нет: сервер возвращает тот же refresh_token, приложение не разлогинивается.
-     Полученный access JWT живёт только в памяти процесса.
+Авторизация — access JWT веб-сессии chat.qwen.ai. Единственный источник:
+  %APPDATA%/Qwen/Local Storage/leveldb — WAL-логи приложения Qwen, где значения
+  лежат открытым текстом. Читается только самое свежее живое access-JWT,
+  строго read-only; токен уходит только на хосты *.qwen.com.
+  Сессию плагин не обновляет: refresh-cookie и auth.qwen.ai не трогаются.
+  Браузерные профили (Chrome и др.) не читаются.
 Токены наружу (в окно) не отдаются: уходят только проценты и времена сброса.
-Оба пути пусты (cookie истёк/удалён, вход не выполнен) — ошибка no_token.
+Живого access-JWT нет (приложение давно не запускалось, вход не выполнен) — ошибка no_token.
 """
 
 import base64
@@ -32,12 +26,10 @@ import glob
 import json
 import os
 import re
-import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
-import uuid
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -45,9 +37,7 @@ from fastapi import APIRouter
 router = APIRouter()
 
 ENTITLEMENT = "https://sg-entitlement.qwen.com"
-MEMBER = "https://sg-member.qwen.com"
-AUTH_REFRESH = "https://auth.qwen.ai/api/v2/auths/refresh"
-PARAMS = "?biz_id=ai_qwen&chat_client=h5&fr=pc&pr=qwen-i18n&la=ru-RU&tz=Asia%2FYekaterinburg"
+PARAMS = "?biz_id=ai_qwen&chat_client=h5&fr=pc&pr=qwen-i18n"
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -58,7 +48,7 @@ CACHE_TTL = 60
 JWT_RE = re.compile(rb"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")
 
 # На машине могут стоять прокси-переменные (VPN/туннель) — они уводят запросы
-# sg-*.qwen.com и auth.qwen.ai на WAF-челлендж. Ходим напрямую, независимо от окружения.
+# sg-*.qwen.com на WAF-челлендж. Ходим напрямую, независимо от окружения.
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -68,17 +58,11 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirec
 
 LOCK = threading.Lock()
 CACHE = {"ts": 0.0, "data": None}
-# Access JWT, полученный собственным refresh: только в памяти, на диск не пишется.
-MINTED = {"token": None, "exp": 0.0}
 
 
-def _ls_dirs():
-    la = os.environ.get("LOCALAPPDATA", str(Path.home()))
+def _ls_dir():
     ro = os.environ.get("APPDATA", str(Path.home()))
-    return [
-        ("qwen-app", os.path.join(ro, "Qwen", "Local Storage", "leveldb")),
-        ("chrome-default", os.path.join(la, r"Google\Chrome\User Data\Default\Local Storage", "leveldb")),
-    ]
+    return os.path.join(ro, "Qwen", "Local Storage", "leveldb")
 
 
 def _payload(tok: str):
@@ -99,86 +83,13 @@ def _jwt_exp(tok: str):
     return exp if isinstance(exp, (int, float)) else None
 
 
-def _refresh_cookie():
-    """Refresh-cookie приложения Qwen (plaintext value). Пока приложение
-    запущено, Cookies-база заблокирована — возвращаем None, это нормально:
-    в этом случае живой access JWT есть в leveldb."""
-    ro = os.environ.get("APPDATA", str(Path.home()))
-    p = os.path.join(ro, "Qwen", "Network", "Cookies")
-    if not os.path.isfile(p):
-        return None
-    uri = Path(p).as_uri()
-    for suffix in ("?mode=ro", "?immutable=1"):
-        try:
-            con = sqlite3.connect(uri + suffix, uri=True, timeout=2)
-            try:
-                row = con.execute(
-                    "SELECT value FROM cookies WHERE host_key='.qwen.ai' AND name='refresh_token'"
-                ).fetchone()
-            finally:
-                con.close()
-        except sqlite3.Error:
-            continue
-        if row and row[0]:
-            d = _payload(row[0])
-            if d and d.get("type") == "refresh_token" and isinstance(d.get("exp"), (int, float)) and d["exp"] > time.time():
-                return row[0]
-        return None
-    return None
-
-
-def _mint_access(force: bool = False):
-    """Обновить веб-сессию через refresh-cookie. Возвращает (token, exp)."""
-    now = time.time()
-    if not force and MINTED["token"] and MINTED["exp"] - now > 60:
-        return MINTED["token"], MINTED["exp"]
-    rt = _refresh_cookie()
-    if not rt:
-        return None, 0.0
-    offset = time.localtime().tm_gmtoff
-    sign = "+" if offset >= 0 else "-"
-    hh, mm = divmod(abs(offset) // 60, 60)
-    tz = time.strftime("%a %b %d %Y %H:%M:%S", time.localtime()) + f" GMT{sign}{hh:02d}{mm:02d}"
-    req = urllib.request.Request(AUTH_REFRESH, method="GET")
-    for k, v in {
-        "User-Agent": UA,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "Cookie": f"refresh_token={rt}",
-        "Origin": "https://chat.qwen.ai",
-        "Referer": "https://chat.qwen.ai/",
-        "x-request-origin": "https://chat.qwen.ai",
-        "X-Request-Id": str(uuid.uuid4()),
-        "Timezone": tz,
-        "Version": FE_VERSION,
-        "source": "web",
-    }.items():
-        req.add_header(k, v)
-    try:
-        with OPENER.open(req, timeout=20) as resp:
-            raw = resp.read().decode("utf-8")
-        if raw.lstrip().startswith("<"):
-            return None, 0.0
-        d = json.loads(raw)
-    except Exception:  # noqa: BLE001 - сеть/разбор: чип покажет причину
-        return None, 0.0
-    data = d.get("data") or {}
-    at = data.get("access_token") if d.get("success") else None
-    if not at:
-        return None, 0.0
-    exp = _jwt_exp(at) or now + 900
-    MINTED["token"], MINTED["exp"] = at, float(exp)
-    return at, float(exp)
-
-
 def _best_token():
-    """Самый свежий живой access JWT из локальных хранилищ: (token, source, exp)."""
+    """Самый свежий живой access JWT из leveldb приложения Qwen: (token, source, exp)."""
     now = time.time()
     best = (0.0, None, None)
     horizon = now + 90 * 24 * 3600
-    for source, lsdir in _ls_dirs():
-        if not os.path.isdir(lsdir):
-            continue
+    lsdir = _ls_dir()
+    if os.path.isdir(lsdir):
         try:
             logs = sorted(glob.glob(os.path.join(lsdir, "*.log")), key=os.path.getmtime, reverse=True)[:3]
             for f in logs:
@@ -187,9 +98,9 @@ def _best_token():
                     tok = m.group().decode()
                     exp = _jwt_exp(tok)
                     if exp and now < exp < horizon and exp > best[0]:
-                        best = (float(exp), tok, source)
+                        best = (float(exp), tok, "qwen-app")
         except OSError:
-            continue
+            pass
     return best[1], best[2], best[0]
 
 
@@ -233,25 +144,13 @@ def _usage_call(token: str):
 
 def _fetch() -> dict:
     token, source, exp = _best_token()
-    if not token or (exp and exp - time.time() < 60):
-        minted, mexp = _mint_access()
-        if minted and (not exp or mexp > exp):
-            token, source, exp = minted, "cookie-refresh", mexp
     if not token:
         return {"error": "no_token", "windows": []}
 
     result = {"windows": [], "token_source": source}
     usage, err = _usage_call(token)
-    if err in ("http_401", "not_logged_in"):
-        # Токен протух между поиском и запросом — один повтор со свежим.
-        minted, mexp = _mint_access(force=True)
-        if minted:
-            usage, err = _usage_call(minted)
-            if not err:
-                token, source, exp = minted, "cookie-refresh", mexp
-                result["token_source"] = source
     if err:
-        return {"error": err, "windows": [], "token_source": result["token_source"]}
+        return {"error": err, "windows": [], "token_source": source}
 
     remaining = usage.get("remainingPercent")
     if type(remaining) in (int, float) and 0 <= remaining <= 100:
